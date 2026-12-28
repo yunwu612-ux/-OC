@@ -15,15 +15,25 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Java
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android API 36
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          sdkmanager --list_installed
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -34,8 +44,40 @@ jobs:
       - name: Generate Android platform project
         run: flutter create --platforms=android --org com.digiforge.app .
 
-      - name: Install dependencies
+      - name: Set Android compileSdk to 36
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("android/app/build.gradle.kts")
+          if p.exists():
+              s = p.read_text(encoding="utf-8")
+              old = "compileSdk = flutter.compileSdkVersion"
+              if old in s:
+                  s = s.replace(old, "compileSdk = 36")
+              elif "compileSdk = 36" not in s:
+                  raise SystemExit("Could not locate compileSdk declaration in android/app/build.gradle.kts")
+              p.write_text(s, encoding="utf-8")
+          else:
+              p = Path("android/app/build.gradle")
+              if not p.exists():
+                  raise SystemExit("Android app Gradle file not found")
+              s = p.read_text(encoding="utf-8")
+              if "compileSdkVersion flutter.compileSdkVersion" in s:
+                  s = s.replace("compileSdkVersion flutter.compileSdkVersion", "compileSdkVersion 36")
+              elif "compileSdk 36" not in s and "compileSdkVersion 36" not in s:
+                  raise SystemExit("Could not locate compileSdk declaration in android/app/build.gradle")
+              p.write_text(s, encoding="utf-8")
+          print("Android compileSdk is configured to API 36.")
+          PY
+
+      - name: Install Flutter dependencies
         run: flutter pub get
+
+      - name: Verify Flutter and Android configuration
+        run: |
+          flutter doctor -v
+          grep -n "compileSdk" android/app/build.gradle* || true
 
       - name: Build release APK
         run: flutter build apk --release
