@@ -8,8 +8,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
-import 'package:cross_file/cross_file.dart';
-import 'package:share_plus/share_plus.dart';
+import 'package:file_saver/file_saver.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:image/image.dart' as img;
 
@@ -232,36 +231,25 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _exportBytes(Uint8List bytes, String fileName, String mimeType, String title) async {
+    if (!mounted) return;
     try {
-      final dir = await getTemporaryDirectory();
-      final tempFile = File('${dir.path}${Platform.pathSeparator}$fileName');
-      await tempFile.writeAsBytes(bytes, flush: true);
-      if (Platform.isAndroid || Platform.isIOS) {
-        try {
-          await Share.shareXFiles([XFile(tempFile.path, mimeType: mimeType, name: fileName)], text: title);
-          if (mounted) _message('已调用系统分享菜单，请选择“保存到文件”完成导出。');
-          return;
-        } catch (shareError) {
-          if (mounted) _message('系统分享不可用，正在尝试系统文件保存：$shareError');
-        }
-      }
-      final path = await FilePicker.platform.saveFile(
-        dialogTitle: title, fileName: fileName, type: FileType.custom,
-        allowedExtensions: [fileName.split('.').last], bytes: bytes,
+      final ext = fileName.contains('.') ? fileName.split('.').last.toLowerCase() : 'bin';
+      final savedPath = await FileSaver.instance.saveAs(
+        name: fileName.substring(0, fileName.length - ext.length - 1),
+        bytes: bytes,
+        ext: ext,
+        mimeType: MimeType.get(ext == 'jpg' ? 'jpeg' : ext),
+        customMimeType: mimeType,
+        dialogTitle: title,
       );
       if (!mounted) return;
-      if (path != null && path.isNotEmpty) {
-        _message('导出成功：$path');
-      } else if (Platform.isAndroid || Platform.isIOS) {
-        final docs = await getApplicationDocumentsDirectory();
-        final saved = File('${docs.path}${Platform.pathSeparator}$fileName');
-        await saved.writeAsBytes(bytes, flush: true);
-        if (mounted) _message('系统保存窗口未返回路径，文件已保存到应用文档目录：${saved.path}');
+      if (savedPath == null || savedPath.trim().isEmpty) {
+        _message('已取消保存，文件没有导出。');
       } else {
-        _message('已取消导出。');
+        _message('文件保存完成：$savedPath');
       }
     } catch (e) {
-      if (mounted) _message('导出失败：$e');
+      if (mounted) _message('导出失败，文件未确认保存：$e');
     }
   }
 
@@ -426,13 +414,7 @@ class _HomePageState extends State<HomePage> {
             child: EvolutionTreeView(
               monsters: monsters, links: evolutions, stages: stages,
               onTapMonster: _editMonster,
-              onDragMonster: (monster, delta) {
-                setState(() {
-                  monster.diagramDx = (monster.diagramDx + delta.dx).clamp(-300.0, 900.0).toDouble();
-                  monster.diagramDy = (monster.diagramDy + delta.dy).clamp(-300.0, 1200.0).toDouble();
-                });
-                _save();
-              },
+              onDragEnd: () => _save(),
             ),
           ),
         )),
@@ -459,19 +441,24 @@ class _HomePageState extends State<HomePage> {
     Card(child: ListTile(leading: const Icon(Icons.backup_outlined), title: const Text('导出 OC 数据备份'), subtitle: const Text('JSON 文件，包含图片与进化关系'), onTap: _backup)),
     Card(child: ListTile(leading: const Icon(Icons.restore), title: const Text('从备份恢复'), subtitle: const Text('恢复会覆盖当前设备上的数据'), onTap: _restore)),
     const SizedBox(height: 20),
-    const ListTile(leading: Icon(Icons.info_outline), title: Text('DigiForge V1.3'), subtitle: Text('本地数码兽 OC 图鉴与进化链工具')),
+    const ListTile(leading: Icon(Icons.info_outline), title: Text('DigiForge V1.4'), subtitle: Text('本地数码兽 OC 图鉴与进化链工具')),
     const Padding(padding: EdgeInsets.all(16), child: Text('提示：进化链可拖拽节点并缩放/平移；图片可导出 PNG 或 JPG。移动设备会打开系统分享菜单或回退保存到应用文档目录。备份文件请妥善保存。')),
   ]);
 }
 
-class EvolutionTreeView extends StatelessWidget {
-  const EvolutionTreeView({super.key, required this.monsters, required this.links, required this.stages, required this.onTapMonster, required this.onDragMonster});
+class EvolutionTreeView extends StatefulWidget {
+  const EvolutionTreeView({super.key, required this.monsters, required this.links, required this.stages, required this.onTapMonster, required this.onDragEnd});
   final List<Monster> monsters;
   final List<LinkData> links;
   final List<String> stages;
   final ValueChanged<Monster> onTapMonster;
-  final void Function(Monster, Offset) onDragMonster;
+  final VoidCallback onDragEnd;
 
+  @override
+  State<EvolutionTreeView> createState() => _EvolutionTreeViewState();
+}
+
+class _EvolutionTreeViewState extends State<EvolutionTreeView> {
   static const double nodeWidth = 190;
   static const double nodeHeight = 92;
   static const double columnGap = 105;
@@ -479,14 +466,14 @@ class EvolutionTreeView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final stageNames = <String>[...stages];
-    for (final m in monsters) {
+    final stageNames = <String>[...widget.stages];
+    for (final m in widget.monsters) {
       if (!stageNames.contains(m.stage)) stageNames.add(m.stage);
     }
     if (stageNames.isEmpty) stageNames.add('未分期');
     final grouped = <String, List<Monster>>{};
     for (final stage in stageNames) {
-      grouped[stage] = monsters.where((m) => m.stage == stage).toList();
+      grouped[stage] = widget.monsters.where((m) => m.stage == stage).toList();
     }
     final maxRows = grouped.values.fold<int>(1, (v, list) => list.length > v ? list.length : v);
     final width = 48 + stageNames.length * (nodeWidth + columnGap) - columnGap + 48;
@@ -505,39 +492,46 @@ class EvolutionTreeView extends StatelessWidget {
         final nodeY = y + m.diagramDy;
         centers[m.id] = Offset(nodeX + nodeWidth / 2, nodeY + nodeHeight / 2);
         widgets.add(Positioned(left: nodeX, top: nodeY, width: nodeWidth, height: nodeHeight, child: _EvolutionNode(
-          monster: m, onTap: () => onTapMonster(m), onDrag: (delta) => onDragMonster(m, delta),
+          key: ValueKey(m.id), monster: m, onTap: () => widget.onTapMonster(m),
+          onDrag: (delta) {
+            m.diagramDx = (m.diagramDx + delta.dx).clamp(-300.0, 900.0).toDouble();
+            m.diagramDy = (m.diagramDy + delta.dy).clamp(-300.0, 1200.0).toDouble();
+            setState(() {});
+          },
+          onDragEnd: widget.onDragEnd,
         )));
       }
     }
-    return Container(
-      width: width,
-      height: height,
-      color: Theme.of(context).colorScheme.surface,
+    return RepaintBoundary(child: Container(
+      width: width, height: height, color: Theme.of(context).colorScheme.surface,
       child: Stack(children: [
-        Positioned.fill(child: CustomPaint(painter: EvolutionLinesPainter(links: links, centers: centers, color: Theme.of(context).colorScheme.primary, labelColor: Theme.of(context).colorScheme.onSurfaceVariant))),
+        Positioned.fill(child: CustomPaint(painter: EvolutionLinesPainter(links: widget.links, centers: centers, color: Theme.of(context).colorScheme.primary, labelColor: Theme.of(context).colorScheme.onSurfaceVariant))),
         ...widgets,
       ]),
-    );
+    ));
   }
 }
 
 class _EvolutionNode extends StatelessWidget {
-  const _EvolutionNode({required this.monster, required this.onTap, required this.onDrag});
+  const _EvolutionNode({super.key, required this.monster, required this.onTap, required this.onDrag, required this.onDragEnd});
   final Monster monster;
   final VoidCallback onTap;
   final ValueChanged<Offset> onDrag;
+  final VoidCallback onDragEnd;
 
   @override
-  Widget build(BuildContext context) => Card(
+  Widget build(BuildContext context) => RepaintBoundary(child: Card(
     margin: EdgeInsets.zero,
     elevation: 2,
     clipBehavior: Clip.antiAlias,
     child: GestureDetector(
       onTap: onTap,
       onPanUpdate: (details) => onDrag(details.delta),
+      onPanEnd: (_) => onDragEnd(),
+      onPanCancel: onDragEnd,
       child: Padding(padding: const EdgeInsets.all(9), child: Row(children: [
         ClipRRect(borderRadius: BorderRadius.circular(9), child: SizedBox(width: 66, height: 66, child: monster.imageBase64.isNotEmpty
-          ? Image.memory(base64Decode(monster.imageBase64), fit: BoxFit.cover, errorBuilder: (_, __, ___) => const _EvolutionPlaceholder())
+          ? Image.memory(base64Decode(monster.imageBase64), fit: BoxFit.cover, cacheWidth: 132, cacheHeight: 132, errorBuilder: (_, __, ___) => const _EvolutionPlaceholder())
           : const _EvolutionPlaceholder())),
         const SizedBox(width: 9),
         Expanded(child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -547,7 +541,7 @@ class _EvolutionNode extends StatelessWidget {
         ])),
       ])),
     ),
-  );
+  ));
 }
 
 class _EvolutionPlaceholder extends StatelessWidget {

@@ -1,8 +1,8 @@
-# DigiForge V1.3
+# DigiForge V1.4
 
 DigiForge 是本地数码兽 OC 图鉴与进化链编辑器，支持 Android 与 Windows。
 
-## V1.3 更新
+## V1.4 更新
 - 进化图节点可拖拽，自由调整位置并自动保存。
 - 进化图支持缩放与画布平移，适合大型多分支进化树。
 - 图片导出支持 PNG 与 JPG。
@@ -16,3 +16,8 @@ DigiForge 是本地数码兽 OC 图鉴与进化链编辑器，支持 Android 与
 flutter pub get
 flutter run
 ```
+
+
+## V1.4 更新
+- 图片 PNG/JPG 与 JSON 备份统一使用系统文件保存 API；只有保存 API 返回成功路径时才显示保存成功。
+- 进化节点拖动期间只刷新进化画布，不再每个指针事件重建整个主页面或写入磁盘；拖动结束后统一保存位置。
