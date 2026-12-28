@@ -11,6 +11,7 @@ import 'package:flutter/services.dart';
 import 'package:cross_file/cross_file.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:image/image.dart' as img;
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -33,6 +34,8 @@ class Monster {
     this.personality = '',
     this.lore = '',
     this.imageBase64 = '',
+    this.diagramDx = 0,
+    this.diagramDy = 0,
   });
 
   final String id;
@@ -45,11 +48,14 @@ class Monster {
   String personality;
   String lore;
   String imageBase64;
+  double diagramDx;
+  double diagramDy;
 
   Map<String, dynamic> toJson() => {
     'id': id, 'name': name, 'stage': stage, 'attribute': attribute,
     'kind': kind, 'description': description, 'skills': skills,
     'personality': personality, 'lore': lore, 'imageBase64': imageBase64,
+    'diagramDx': diagramDx, 'diagramDy': diagramDy,
   };
 
   factory Monster.fromJson(Map<String, dynamic> j) => Monster(
@@ -63,6 +69,8 @@ class Monster {
     personality: j['personality'] ?? '',
     lore: j['lore'] ?? '',
     imageBase64: j['imageBase64'] ?? '',
+    diagramDx: (j['diagramDx'] as num?)?.toDouble() ?? 0,
+    diagramDy: (j['diagramDy'] as num?)?.toDouble() ?? 0,
   );
 }
 
@@ -225,24 +233,33 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _exportBytes(Uint8List bytes, String fileName, String mimeType, String title) async {
     try {
+      final dir = await getTemporaryDirectory();
+      final tempFile = File('${dir.path}${Platform.pathSeparator}$fileName');
+      await tempFile.writeAsBytes(bytes, flush: true);
       if (Platform.isAndroid || Platform.isIOS) {
-        final dir = await getTemporaryDirectory();
-        final file = File('${dir.path}${Platform.pathSeparator}$fileName');
-        await file.writeAsBytes(bytes, flush: true);
-        await Share.shareXFiles([XFile(file.path, mimeType: mimeType, name: fileName)], text: title);
-        if (mounted) _message('已打开系统分享/保存菜单，请选择保存到设备或其他目标。');
-        return;
+        try {
+          await Share.shareXFiles([XFile(tempFile.path, mimeType: mimeType, name: fileName)], text: title);
+          if (mounted) _message('已调用系统分享菜单，请选择“保存到文件”完成导出。');
+          return;
+        } catch (shareError) {
+          if (mounted) _message('系统分享不可用，正在尝试系统文件保存：$shareError');
+        }
       }
       final path = await FilePicker.platform.saveFile(
-        dialogTitle: title,
-        fileName: fileName,
-        type: FileType.custom,
-        allowedExtensions: [fileName.split('.').last],
-        bytes: bytes,
+        dialogTitle: title, fileName: fileName, type: FileType.custom,
+        allowedExtensions: [fileName.split('.').last], bytes: bytes,
       );
       if (!mounted) return;
-      if (path != null) _message('文件已导出：$path');
-      else _message('已取消导出。');
+      if (path != null && path.isNotEmpty) {
+        _message('导出成功：$path');
+      } else if (Platform.isAndroid || Platform.isIOS) {
+        final docs = await getApplicationDocumentsDirectory();
+        final saved = File('${docs.path}${Platform.pathSeparator}$fileName');
+        await saved.writeAsBytes(bytes, flush: true);
+        if (mounted) _message('系统保存窗口未返回路径，文件已保存到应用文档目录：${saved.path}');
+      } else {
+        _message('已取消导出。');
+      }
     } catch (e) {
       if (mounted) _message('导出失败：$e');
     }
@@ -278,26 +295,42 @@ class _HomePageState extends State<HomePage> {
     } catch (e) { _message('备份文件无法读取：$e'); }
   }
 
-  Future<void> _exportPng() async {
+  Future<void> _exportEvolutionImage({required bool jpeg}) async {
     try {
-      // Ensure the evolution diagram has completed layout before capturing it.
+      if (monsters.isEmpty) { _message('当前没有数码兽，无法导出进化图。'); return; }
       await WidgetsBinding.instance.endOfFrame;
-      final boundary = evolutionKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
-      if (boundary == null || !boundary.hasSize) {
-        if (mounted) _message('进化图尚未完成布局，请稍后再试。');
-        return;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      final render = evolutionKey.currentContext?.findRenderObject();
+      if (render is! RenderRepaintBoundary || !render.hasSize || render.size.isEmpty) {
+        _message('进化图尚未完成绘制，请稍后再试。'); return;
       }
-      final uiImage = await boundary.toImage(pixelRatio: 2.5);
+      final uiImage = await render.toImage(pixelRatio: 2.0);
       try {
         final data = await uiImage.toByteData(format: ImageByteFormat.png);
-        if (data == null) throw Exception('无法生成 PNG 图片数据');
-        await _exportBytes(data.buffer.asUint8List(), 'DigiForge-Evolution.png', 'image/png', '导出 DigiForge 进化链 PNG');
-      } finally {
-        uiImage.dispose();
-      }
-    } catch (e) {
-      if (mounted) _message('PNG 导出失败：$e');
-    }
+        if (data == null) throw Exception('截图数据为空');
+        var bytes = data.buffer.asUint8List();
+        var name = 'DigiForge-Evolution.png';
+        var mime = 'image/png';
+        if (jpeg) {
+          final decoded = img.decodePng(bytes);
+          if (decoded == null) throw Exception('PNG 解码失败，无法转换 JPG');
+          bytes = Uint8List.fromList(img.encodeJpg(decoded, quality: 92));
+          name = 'DigiForge-Evolution.jpg';
+          mime = 'image/jpeg';
+        }
+        await _exportBytes(bytes, name, mime, '导出 DigiForge 进化链 ${jpeg ? 'JPG' : 'PNG'}');
+      } finally { uiImage.dispose(); }
+    } catch (e) { if (mounted) _message('图片导出失败：$e'); }
+  }
+
+  Future<void> _chooseImageExport() async {
+    final format = await showModalBottomSheet<String>(context: context, builder: (ctx) => SafeArea(
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        ListTile(leading: const Icon(Icons.image), title: const Text('导出 PNG'), onTap: () => Navigator.pop(ctx, 'png')),
+        ListTile(leading: const Icon(Icons.photo), title: const Text('导出 JPG'), onTap: () => Navigator.pop(ctx, 'jpg')),
+      ]),
+    ));
+    if (format != null) await _exportEvolutionImage(jpeg: format == 'jpg');
   }
 
   @override
@@ -381,21 +414,25 @@ class _HomePageState extends State<HomePage> {
     Padding(padding: const EdgeInsets.fromLTRB(16, 12, 16, 4), child: Row(children: [
       const Expanded(child: Text('进化链 · 节点关系图', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18))),
       IconButton(tooltip: '添加进化连线', onPressed: () => _addLink(relation: false), icon: const Icon(Icons.add_link)),
-      IconButton(tooltip: '导出 PNG', onPressed: _exportPng, icon: const Icon(Icons.image_outlined)),
+      IconButton(tooltip: '导出 PNG / JPG', onPressed: _chooseImageExport, icon: const Icon(Icons.file_download_outlined)),
     ])),
     Expanded(child: monsters.isEmpty
       ? _empty(Icons.account_tree_outlined, '还没有进化链', '先在图鉴中创建数码兽，再添加进化连线。')
-      : SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: SingleChildScrollView(
-            child: RepaintBoundary(
-              key: evolutionKey,
-              child: EvolutionTreeView(
-                monsters: monsters,
-                links: evolutions,
-                stages: stages,
-                onTapMonster: _editMonster,
-              ),
+      : InteractiveViewer(
+          constrained: false, minScale: .35, maxScale: 2.8,
+          boundaryMargin: const EdgeInsets.all(500),
+          child: RepaintBoundary(
+            key: evolutionKey,
+            child: EvolutionTreeView(
+              monsters: monsters, links: evolutions, stages: stages,
+              onTapMonster: _editMonster,
+              onDragMonster: (monster, delta) {
+                setState(() {
+                  monster.diagramDx = (monster.diagramDx + delta.dx).clamp(-300.0, 900.0).toDouble();
+                  monster.diagramDy = (monster.diagramDy + delta.dy).clamp(-300.0, 1200.0).toDouble();
+                });
+                _save();
+              },
             ),
           ),
         )),
@@ -422,17 +459,18 @@ class _HomePageState extends State<HomePage> {
     Card(child: ListTile(leading: const Icon(Icons.backup_outlined), title: const Text('导出 OC 数据备份'), subtitle: const Text('JSON 文件，包含图片与进化关系'), onTap: _backup)),
     Card(child: ListTile(leading: const Icon(Icons.restore), title: const Text('从备份恢复'), subtitle: const Text('恢复会覆盖当前设备上的数据'), onTap: _restore)),
     const SizedBox(height: 20),
-    const ListTile(leading: Icon(Icons.info_outline), title: Text('DigiForge V1.0'), subtitle: Text('本地数码兽 OC 图鉴与进化链工具')),
-    const Padding(padding: EdgeInsets.all(16), child: Text('提示：进化链可横向/纵向滚动查看；移动设备导出会打开系统分享菜单，可选择保存文件。备份文件请妥善保存。')),
+    const ListTile(leading: Icon(Icons.info_outline), title: Text('DigiForge V1.3'), subtitle: Text('本地数码兽 OC 图鉴与进化链工具')),
+    const Padding(padding: EdgeInsets.all(16), child: Text('提示：进化链可拖拽节点并缩放/平移；图片可导出 PNG 或 JPG。移动设备会打开系统分享菜单或回退保存到应用文档目录。备份文件请妥善保存。')),
   ]);
 }
 
 class EvolutionTreeView extends StatelessWidget {
-  const EvolutionTreeView({super.key, required this.monsters, required this.links, required this.stages, required this.onTapMonster});
+  const EvolutionTreeView({super.key, required this.monsters, required this.links, required this.stages, required this.onTapMonster, required this.onDragMonster});
   final List<Monster> monsters;
   final List<LinkData> links;
   final List<String> stages;
   final ValueChanged<Monster> onTapMonster;
+  final void Function(Monster, Offset) onDragMonster;
 
   static const double nodeWidth = 190;
   static const double nodeHeight = 92;
@@ -463,8 +501,12 @@ class EvolutionTreeView extends StatelessWidget {
       for (var row = 0; row < list.length; row++) {
         final m = list[row];
         final y = 66.0 + row * (nodeHeight + rowGap);
-        centers[m.id] = Offset(x + nodeWidth / 2, y + nodeHeight / 2);
-        widgets.add(Positioned(left: x, top: y, width: nodeWidth, height: nodeHeight, child: _EvolutionNode(monster: m, onTap: () => onTapMonster(m))));
+        final nodeX = x + m.diagramDx;
+        final nodeY = y + m.diagramDy;
+        centers[m.id] = Offset(nodeX + nodeWidth / 2, nodeY + nodeHeight / 2);
+        widgets.add(Positioned(left: nodeX, top: nodeY, width: nodeWidth, height: nodeHeight, child: _EvolutionNode(
+          monster: m, onTap: () => onTapMonster(m), onDrag: (delta) => onDragMonster(m, delta),
+        )));
       }
     }
     return Container(
@@ -480,17 +522,19 @@ class EvolutionTreeView extends StatelessWidget {
 }
 
 class _EvolutionNode extends StatelessWidget {
-  const _EvolutionNode({required this.monster, required this.onTap});
+  const _EvolutionNode({required this.monster, required this.onTap, required this.onDrag});
   final Monster monster;
   final VoidCallback onTap;
+  final ValueChanged<Offset> onDrag;
 
   @override
   Widget build(BuildContext context) => Card(
     margin: EdgeInsets.zero,
     elevation: 2,
     clipBehavior: Clip.antiAlias,
-    child: InkWell(
+    child: GestureDetector(
       onTap: onTap,
+      onPanUpdate: (details) => onDrag(details.delta),
       child: Padding(padding: const EdgeInsets.all(9), child: Row(children: [
         ClipRRect(borderRadius: BorderRadius.circular(9), child: SizedBox(width: 66, height: 66, child: monster.imageBase64.isNotEmpty
           ? Image.memory(base64Decode(monster.imageBase64), fit: BoxFit.cover, errorBuilder: (_, __, ___) => const _EvolutionPlaceholder())
@@ -621,6 +665,7 @@ class _MonsterDialogState extends State<MonsterDialog> {
           id: widget.monster?.id ?? widget.id, name: name.text.trim(), stage: stage,
           attribute: attribute.text.trim(), kind: kind.text.trim(), description: description.text.trim(),
           skills: skills.text.trim(), personality: personality.text.trim(), lore: lore.text.trim(), imageBase64: imageBase64,
+          diagramDx: widget.monster?.diagramDx ?? 0, diagramDy: widget.monster?.diagramDy ?? 0,
         ));
       }, child: const Text('保存')),
     ],

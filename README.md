@@ -1,38 +1,18 @@
-# DigiForge V1.2
+# DigiForge V1.3
 
-DigiForge 是一个面向 Digimon OC 创作的本地数码兽图鉴与进化链编辑器。采用 Flutter，一套代码构建 Android 与 Windows。
+DigiForge 是本地数码兽 OC 图鉴与进化链编辑器，支持 Android 与 Windows。
 
-## 功能
-- 数码兽档案：名称、阶段、属性、类型、简介、技能、性格、背景设定与图片。
-- 进化链：多分支进化、进化条件、关系连线。
-- 自定义阶段：可添加、重命名、删除自定义阶段。
-- PNG 导出：将当前进化图导出为 PNG。
-- JSON 备份与恢复：包含档案、进化边、关系边和图片数据（图片以 Base64 嵌入）。
-- 本地存储：数据保存在应用文档目录的 `digiforge_data.json`，不需要账号或云服务。
+## V1.3 更新
+- 进化图节点可拖拽，自由调整位置并自动保存。
+- 进化图支持缩放与画布平移，适合大型多分支进化树。
+- 图片导出支持 PNG 与 JPG。
+- 导出流程先生成实际文件，再调用系统分享/保存；移动端分享不可用时回退系统文件保存，仍无路径时保存到应用文档目录并显示路径。
+- 保留 JSON 备份/恢复、本地存储、自定义阶段和多分支进化。
 
-## GitHub Actions
-上传整个项目到 GitHub 仓库后，进入 **Actions**：
-- `Build DigiForge Android APK`：生成 `DigiForge-Android-APK` Artifact。
-- `Build DigiForge Windows`：生成 `DigiForge-Windows-ZIP` Artifact。
+## GitHub 构建
+上传整个项目到仓库根目录，通过 `.github/workflows/build-android.yml` 和 `build-windows.yml` 构建。Android 工作流使用 Android API 36。
 
-也可以在 Actions 页面手动运行 workflow。构建完成后进入对应运行记录的 Artifacts 下载。
-
-## 本地运行
-安装 Flutter stable（3.24 或更新版本），然后：
 ```bash
-flutter create --platforms=android,windows --org com.digiforge.app .
 flutter pub get
 flutter run
 ```
-
-## 数据说明
-V1.0 默认仅在当前设备本地保存。请定期使用“备份/恢复”导出 JSON 文件。卸载应用可能清除应用私有目录中的数据。
-
-
-## V1.2 更新
-
-- 修复 PNG 进化链导出流程：等待图表完成布局后再生成 PNG，避免尚未渲染时捕获失败。
-- Android/iOS 导出改为调用系统分享/保存菜单；Windows 继续使用文件保存对话框。
-- JSON 备份导出同样适配移动端系统分享菜单。
-- 进化链改为按进化阶段分列的节点图，节点之间使用带箭头的曲线连接；支持多分支和进化条件标签。
-- 点击节点可直接编辑对应数码兽。
