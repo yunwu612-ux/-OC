@@ -1,12 +1,15 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui' show ImageByteFormat;
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
-import 'package:image/image.dart' as img;
+import 'package:cross_file/cross_file.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
 
 void main() async {
@@ -220,18 +223,40 @@ class _HomePageState extends State<HomePage> {
     controller.dispose();
   }
 
+  Future<void> _exportBytes(Uint8List bytes, String fileName, String mimeType, String title) async {
+    try {
+      if (Platform.isAndroid || Platform.isIOS) {
+        final dir = await getTemporaryDirectory();
+        final file = File('${dir.path}${Platform.pathSeparator}$fileName');
+        await file.writeAsBytes(bytes, flush: true);
+        await Share.shareXFiles([XFile(file.path, mimeType: mimeType, name: fileName)], text: title);
+        if (mounted) _message('已打开系统分享/保存菜单，请选择保存到设备或其他目标。');
+        return;
+      }
+      final path = await FilePicker.platform.saveFile(
+        dialogTitle: title,
+        fileName: fileName,
+        type: FileType.custom,
+        allowedExtensions: [fileName.split('.').last],
+        bytes: bytes,
+      );
+      if (!mounted) return;
+      if (path != null) _message('文件已导出：$path');
+      else _message('已取消导出。');
+    } catch (e) {
+      if (mounted) _message('导出失败：$e');
+    }
+  }
+
   Future<void> _backup() async {
-    await _save();
-    final f = await _dataFile;
-    final bytes = await f.readAsBytes();
-    final path = await FilePicker.platform.saveFile(
-      dialogTitle: '保存 DigiForge 备份',
-      fileName: 'DigiForge-Backup.json',
-      type: FileType.custom,
-      allowedExtensions: ['json'],
-      bytes: bytes,
-    );
-    if (path != null) _message('备份已导出。');
+    try {
+      await _save();
+      final f = await _dataFile;
+      final bytes = await f.readAsBytes();
+      await _exportBytes(bytes, 'DigiForge-Backup.json', 'application/json', '导出 DigiForge 数据备份');
+    } catch (e) {
+      if (mounted) _message('备份导出失败：$e');
+    }
   }
 
   Future<void> _restore() async {
@@ -254,22 +279,25 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _exportPng() async {
-    final boundary = evolutionKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
-    if (boundary == null) { _message('进化图尚未准备好。'); return; }
     try {
-      final uiImage = await boundary.toImage(pixelRatio: 3);
-      final data = await uiImage.toByteData(format: ImageByteFormat.png);
-      if (data == null) return;
-      final bytes = data.buffer.asUint8List();
-      final path = await FilePicker.platform.saveFile(
-        dialogTitle: '导出进化链 PNG',
-        fileName: 'DigiForge-Evolution.png',
-        type: FileType.custom,
-        allowedExtensions: ['png'],
-        bytes: bytes,
-      );
-      if (path != null) _message('PNG 已导出。');
-    } catch (e) { _message('导出失败：$e'); }
+      // Ensure the evolution diagram has completed layout before capturing it.
+      await WidgetsBinding.instance.endOfFrame;
+      final boundary = evolutionKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+      if (boundary == null || !boundary.hasSize) {
+        if (mounted) _message('进化图尚未完成布局，请稍后再试。');
+        return;
+      }
+      final uiImage = await boundary.toImage(pixelRatio: 2.5);
+      try {
+        final data = await uiImage.toByteData(format: ImageByteFormat.png);
+        if (data == null) throw Exception('无法生成 PNG 图片数据');
+        await _exportBytes(data.buffer.asUint8List(), 'DigiForge-Evolution.png', 'image/png', '导出 DigiForge 进化链 PNG');
+      } finally {
+        uiImage.dispose();
+      }
+    } catch (e) {
+      if (mounted) _message('PNG 导出失败：$e');
+    }
   }
 
   @override
@@ -351,42 +379,26 @@ class _HomePageState extends State<HomePage> {
 
   Widget _evolution() => Column(children: [
     Padding(padding: const EdgeInsets.fromLTRB(16, 12, 16, 4), child: Row(children: [
-      const Expanded(child: Text('进化路线总览', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18))),
+      const Expanded(child: Text('进化链 · 节点关系图', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18))),
       IconButton(tooltip: '添加进化连线', onPressed: () => _addLink(relation: false), icon: const Icon(Icons.add_link)),
       IconButton(tooltip: '导出 PNG', onPressed: _exportPng, icon: const Icon(Icons.image_outlined)),
     ])),
-    Expanded(child: SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      child: SingleChildScrollView(
-        child: RepaintBoundary(
-          key: evolutionKey,
-          child: Container(
-            color: Theme.of(context).colorScheme.surface,
-            padding: const EdgeInsets.all(24),
-            child: monsters.isEmpty ? const Padding(padding: EdgeInsets.all(50), child: Text('先在图鉴中创建数码兽。'))
-              : Wrap(spacing: 18, runSpacing: 18, children: monsters.map((m) {
-                final next = evolutions.where((e) => e.from == m.id).toList();
-                return SizedBox(width: 190, child: Card(child: Padding(padding: const EdgeInsets.all(12), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Row(children: [
-                    if (m.imageBase64.isNotEmpty) ClipRRect(borderRadius: BorderRadius.circular(8), child: Image.memory(base64Decode(m.imageBase64), width: 48, height: 48, fit: BoxFit.cover))
-                    else const CircleAvatar(child: Icon(Icons.catching_pokemon)),
-                    const SizedBox(width: 9),
-                    Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      Text(m.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.bold)),
-                      Text(m.stage, style: Theme.of(context).textTheme.bodySmall),
-                    ])),
-                  ]),
-                  if (next.isNotEmpty) const Divider(),
-                  ...next.map((e) {
-                    final target = monsters.where((x) => x.id == e.to).firstOrNull;
-                    return Padding(padding: const EdgeInsets.only(top: 4), child: Text('↳ ${target?.name ?? '未知'}${e.condition.isEmpty ? '' : '（${e.condition}）'}', style: Theme.of(context).textTheme.bodySmall));
-                  }),
-                ]))));
-              }).toList()),
+    Expanded(child: monsters.isEmpty
+      ? _empty(Icons.account_tree_outlined, '还没有进化链', '先在图鉴中创建数码兽，再添加进化连线。')
+      : SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: SingleChildScrollView(
+            child: RepaintBoundary(
+              key: evolutionKey,
+              child: EvolutionTreeView(
+                monsters: monsters,
+                links: evolutions,
+                stages: stages,
+                onTapMonster: _editMonster,
+              ),
+            ),
           ),
-        ),
-      ),
-    )),
+        )),
   ]);
 
   Widget _relations() => Column(children: [
@@ -411,8 +423,133 @@ class _HomePageState extends State<HomePage> {
     Card(child: ListTile(leading: const Icon(Icons.restore), title: const Text('从备份恢复'), subtitle: const Text('恢复会覆盖当前设备上的数据'), onTap: _restore)),
     const SizedBox(height: 20),
     const ListTile(leading: Icon(Icons.info_outline), title: Text('DigiForge V1.0'), subtitle: Text('本地数码兽 OC 图鉴与进化链工具')),
-    const Padding(padding: EdgeInsets.all(16), child: Text('提示：PNG 导出当前进化路线总览；备份文件请妥善保存。')),
+    const Padding(padding: EdgeInsets.all(16), child: Text('提示：进化链可横向/纵向滚动查看；移动设备导出会打开系统分享菜单，可选择保存文件。备份文件请妥善保存。')),
   ]);
+}
+
+class EvolutionTreeView extends StatelessWidget {
+  const EvolutionTreeView({super.key, required this.monsters, required this.links, required this.stages, required this.onTapMonster});
+  final List<Monster> monsters;
+  final List<LinkData> links;
+  final List<String> stages;
+  final ValueChanged<Monster> onTapMonster;
+
+  static const double nodeWidth = 190;
+  static const double nodeHeight = 92;
+  static const double columnGap = 105;
+  static const double rowGap = 48;
+
+  @override
+  Widget build(BuildContext context) {
+    final stageNames = <String>[...stages];
+    for (final m in monsters) {
+      if (!stageNames.contains(m.stage)) stageNames.add(m.stage);
+    }
+    if (stageNames.isEmpty) stageNames.add('未分期');
+    final grouped = <String, List<Monster>>{};
+    for (final stage in stageNames) {
+      grouped[stage] = monsters.where((m) => m.stage == stage).toList();
+    }
+    final maxRows = grouped.values.fold<int>(1, (v, list) => list.length > v ? list.length : v);
+    final width = 48 + stageNames.length * (nodeWidth + columnGap) - columnGap + 48;
+    final height = 92 + maxRows * (nodeHeight + rowGap) + 42;
+    final centers = <String, Offset>{};
+    final widgets = <Widget>[];
+    for (var col = 0; col < stageNames.length; col++) {
+      final stage = stageNames[col];
+      final list = grouped[stage] ?? const <Monster>[];
+      final x = 48.0 + col * (nodeWidth + columnGap);
+      widgets.add(Positioned(left: x, top: 22, width: nodeWidth, child: Text(stage, textAlign: TextAlign.center, style: TextStyle(fontWeight: FontWeight.bold, color: Theme.of(context).colorScheme.primary, fontSize: 16))));
+      for (var row = 0; row < list.length; row++) {
+        final m = list[row];
+        final y = 66.0 + row * (nodeHeight + rowGap);
+        centers[m.id] = Offset(x + nodeWidth / 2, y + nodeHeight / 2);
+        widgets.add(Positioned(left: x, top: y, width: nodeWidth, height: nodeHeight, child: _EvolutionNode(monster: m, onTap: () => onTapMonster(m))));
+      }
+    }
+    return Container(
+      width: width,
+      height: height,
+      color: Theme.of(context).colorScheme.surface,
+      child: Stack(children: [
+        Positioned.fill(child: CustomPaint(painter: EvolutionLinesPainter(links: links, centers: centers, color: Theme.of(context).colorScheme.primary, labelColor: Theme.of(context).colorScheme.onSurfaceVariant))),
+        ...widgets,
+      ]),
+    );
+  }
+}
+
+class _EvolutionNode extends StatelessWidget {
+  const _EvolutionNode({required this.monster, required this.onTap});
+  final Monster monster;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Card(
+    margin: EdgeInsets.zero,
+    elevation: 2,
+    clipBehavior: Clip.antiAlias,
+    child: InkWell(
+      onTap: onTap,
+      child: Padding(padding: const EdgeInsets.all(9), child: Row(children: [
+        ClipRRect(borderRadius: BorderRadius.circular(9), child: SizedBox(width: 66, height: 66, child: monster.imageBase64.isNotEmpty
+          ? Image.memory(base64Decode(monster.imageBase64), fit: BoxFit.cover, errorBuilder: (_, __, ___) => const _EvolutionPlaceholder())
+          : const _EvolutionPlaceholder())),
+        const SizedBox(width: 9),
+        Expanded(child: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(monster.name, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 4),
+          Text(monster.attribute.isEmpty ? monster.stage : '${monster.stage} · ${monster.attribute}', maxLines: 2, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.bodySmall),
+        ])),
+      ])),
+    ),
+  );
+}
+
+class _EvolutionPlaceholder extends StatelessWidget {
+  const _EvolutionPlaceholder();
+  @override
+  Widget build(BuildContext context) => ColoredBox(color: Theme.of(context).colorScheme.surfaceContainerHighest, child: const Center(child: Icon(Icons.catching_pokemon, size: 30)));
+}
+
+class EvolutionLinesPainter extends CustomPainter {
+  EvolutionLinesPainter({required this.links, required this.centers, required this.color, required this.labelColor});
+  final List<LinkData> links;
+  final Map<String, Offset> centers;
+  final Color color;
+  final Color labelColor;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final linePaint = Paint()..color = color.withValues(alpha: .78)..strokeWidth = 3..style = PaintingStyle.stroke;
+    final arrowPaint = Paint()..color = color..style = PaintingStyle.fill;
+    for (final link in links) {
+      final a = centers[link.from];
+      final b = centers[link.to];
+      if (a == null || b == null) continue;
+      final start = Offset(a.dx + 95, a.dy);
+      final end = Offset(b.dx - 95, b.dy);
+      final bend = (end.dx - start.dx).abs() * .48;
+      final path = Path()..moveTo(start.dx, start.dy)..cubicTo(start.dx + bend, start.dy, end.dx - bend, end.dy, end.dx, end.dy);
+      canvas.drawPath(path, linePaint);
+      final angle = math.atan2(end.dy - start.dy, end.dx - start.dx);
+      final arrowPath = Path()
+        ..moveTo(end.dx, end.dy)
+        ..lineTo(end.dx - 12 * math.cos(angle - .48), end.dy - 12 * math.sin(angle - .48))
+        ..lineTo(end.dx - 12 * math.cos(angle + .48), end.dy - 12 * math.sin(angle + .48))
+        ..close();
+      canvas.drawPath(arrowPath, arrowPaint);
+      if (link.condition.trim().isNotEmpty) {
+        final painter = TextPainter(text: TextSpan(text: link.condition, style: TextStyle(color: labelColor, fontSize: 11, backgroundColor: Colors.transparent)), textDirection: TextDirection.ltr, maxLines: 1);
+        // Condition labels are rendered in the middle of each connector.
+        painter.layout(maxWidth: 150);
+        painter.paint(canvas, Offset((start.dx + end.dx - painter.width) / 2, (start.dy + end.dy - painter.height) / 2 - 9));
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant EvolutionLinesPainter oldDelegate) => oldDelegate.links != links || oldDelegate.centers != centers || oldDelegate.color != color || oldDelegate.labelColor != labelColor;
 }
 
 class MonsterDialog extends StatefulWidget {
