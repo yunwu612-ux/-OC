@@ -240,7 +240,6 @@ class _HomePageState extends State<HomePage> {
         ext: ext,
         mimeType: MimeType.get(ext == 'jpg' ? 'jpeg' : ext),
         customMimeType: mimeType,
-        dialogTitle: title,
       );
       if (!mounted) return;
       if (savedPath == null || savedPath.trim().isEmpty) {
