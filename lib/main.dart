@@ -1,14 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:ui' show ImageByteFormat;
+import 'dart:ui' as ui;
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
-import 'package:file_saver/file_saver.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:image/image.dart' as img;
 
@@ -277,21 +276,38 @@ class _HomePageState extends State<HomePage> {
   Future<void> _exportBytes(Uint8List bytes, String fileName, String mimeType, String title) async {
     if (!mounted) return;
     try {
-      final ext = fileName.contains('.') ? fileName.split('.').last.toLowerCase() : 'bin';
-      final resolvedMime = MimeType.get(ext == 'jpg' ? 'jpeg' : ext) ?? MimeType.custom;
-      final savedPath = await FileSaver.instance.saveAs(
-        name: fileName.substring(0, fileName.length - ext.length - 1),
-        bytes: bytes,
-        ext: ext,
-        mimeType: resolvedMime,
-        customMimeType: resolvedMime == MimeType.custom ? mimeType : null,
+      final dot = fileName.lastIndexOf('.');
+      final ext = dot >= 0 ? fileName.substring(dot + 1).toLowerCase() : 'bin';
+      final selectedPath = await FilePicker.platform.saveFile(
+        dialogTitle: title,
+        fileName: fileName,
+        type: FileType.custom,
+        allowedExtensions: [ext],
       );
-      if (!mounted) return;
-      if (savedPath == null || savedPath.trim().isEmpty) {
-        _message('已取消保存，文件没有导出。');
-      } else {
-        _message('文件保存完成：$savedPath');
+      if (selectedPath == null || selectedPath.trim().isEmpty) {
+        if (mounted) _message('已取消保存，文件没有导出。');
+        return;
       }
+
+      var outputPath = selectedPath;
+      if (!outputPath.toLowerCase().endsWith('.$ext')) {
+        outputPath = '$outputPath.$ext';
+      }
+      final output = File(outputPath);
+      await output.writeAsBytes(bytes, flush: true);
+
+      // Do not report success until the file exists and its byte count is verified.
+      if (!await output.exists()) {
+        throw FileSystemException('保存后找不到目标文件', outputPath);
+      }
+      final savedLength = await output.length();
+      if (savedLength != bytes.length || savedLength == 0) {
+        throw FileSystemException(
+          '文件写入校验失败（预期 ${bytes.length} 字节，实际 $savedLength 字节）',
+          outputPath,
+        );
+      }
+      if (mounted) _message('导出成功，已保存 ${savedLength} 字节：$outputPath');
     } catch (e) {
       if (mounted) _message('导出失败，文件未确认保存：$e');
     }
@@ -334,32 +350,358 @@ class _HomePageState extends State<HomePage> {
     } catch (e) { _message('备份文件无法读取：$e'); }
   }
 
+  Future<Uint8List> _renderEvolutionImage({required bool jpeg}) async {
+    final chain = activeChain;
+    if (chain == null) throw StateError('请先选择一条进化链');
+    final chainMonsters = chain.monsterIds
+        .map((id) => monsters.where((m) => m.id == id).firstOrNull)
+        .whereType<Monster>()
+        .toList();
+    if (chainMonsters.isEmpty) throw StateError('当前进化链没有数码兽');
+
+    // Render directly from the data model instead of screenshotting the viewport.
+    // This avoids InteractiveViewer clipping, zoom state, and RepaintBoundary timing
+    // issues that caused empty/truncated exports on Windows.
+    final stageNames = <String>[...stages];
+    for (final monster in chainMonsters) {
+      if (!stageNames.contains(monster.stage)) stageNames.add(monster.stage);
+    }
+    if (stageNames.isEmpty) stageNames.add('未分期');
+
+    const nodeWidth = 190.0;
+    const nodeHeight = 92.0;
+    const columnGap = 105.0;
+    const rowGap = 48.0;
+
+    final grouped = <String, List<Monster>>{
+      for (final stage in stageNames) stage: <Monster>[],
+    };
+    for (final monster in chainMonsters) {
+      grouped.putIfAbsent(monster.stage, () => <Monster>[]).add(monster);
+    }
+
+    final positions = <String, Rect>{};
+    final centers = <String, Offset>{};
+    var maxRight = 0.0;
+    var maxBottom = 0.0;
+    var minLeft = 0.0;
+    var minTop = 0.0;
+
+    for (var col = 0; col < stageNames.length; col++) {
+      final stage = stageNames[col];
+      final items = grouped[stage] ?? const <Monster>[];
+      for (var row = 0; row < items.length; row++) {
+        final monster = items[row];
+        final left = 48.0 + col * (nodeWidth + columnGap) + monster.diagramDx;
+        final top = 66.0 + row * (nodeHeight + rowGap) + monster.diagramDy;
+        final rect = Rect.fromLTWH(left, top, nodeWidth, nodeHeight);
+        positions[monster.id] = rect;
+        centers[monster.id] = rect.center;
+        if (rect.left < minLeft) minLeft = rect.left;
+        if (rect.top < minTop) minTop = rect.top;
+        if (rect.right > maxRight) maxRight = rect.right;
+        if (rect.bottom > maxBottom) maxBottom = rect.bottom;
+      }
+    }
+
+    final headingRight = 48.0 + stageNames.length * (nodeWidth + columnGap) - columnGap;
+    if (headingRight > maxRight) maxRight = headingRight;
+    if (maxRight <= minLeft || maxBottom <= minTop) {
+      throw StateError('进化链画布尺寸无效');
+    }
+
+    const padding = 48.0;
+    final shift = Offset(padding - minLeft, padding - minTop);
+    final logicalWidth = maxRight - minLeft + padding * 2;
+    final logicalHeight = maxBottom - minTop + padding * 2 + 20;
+    const maxPixelDimension = 12000.0;
+    final pixelRatio = math.min(
+      2.0,
+      maxPixelDimension / math.max(logicalWidth, logicalHeight),
+    ).toDouble();
+    final pixelWidth = (logicalWidth * pixelRatio).ceil().clamp(1, 12000).toInt();
+    final pixelHeight = (logicalHeight * pixelRatio).ceil().clamp(1, 12000).toInt();
+
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder)..scale(pixelRatio);
+    final bounds = Rect.fromLTWH(0, 0, logicalWidth, logicalHeight);
+    canvas.drawRect(bounds, Paint()..color = const Color(0xfff7f9fc));
+
+    final titlePainter = TextPainter(
+      text: TextSpan(
+        text: chain.name,
+        style: const TextStyle(
+          color: Color(0xff172033),
+          fontSize: 22,
+          fontWeight: FontWeight.bold,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout(maxWidth: logicalWidth - 40);
+    titlePainter.paint(canvas, Offset(20, 12));
+
+    // Stage headings.
+    for (var col = 0; col < stageNames.length; col++) {
+      final painter = TextPainter(
+        text: TextSpan(
+          text: stageNames[col],
+          style: const TextStyle(
+            color: Color(0xff1769aa),
+            fontSize: 16,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+        maxLines: 1,
+      )..layout(maxWidth: nodeWidth + columnGap);
+      painter.paint(
+        canvas,
+        Offset(48 + col * (nodeWidth + columnGap) + shift.dx, 42 + shift.dy),
+      );
+    }
+
+    // Evolution connectors and arrowheads.
+    final linePaint = Paint()
+      ..color = const Color(0xff287db7)
+      ..strokeWidth = 3
+      ..style = PaintingStyle.stroke;
+    final arrowPaint = Paint()
+      ..color = const Color(0xff287db7)
+      ..style = PaintingStyle.fill;
+    for (final link in chain.links) {
+      final from = centers[link.from];
+      final to = centers[link.to];
+      if (from == null || to == null) continue;
+      final startPoint = Offset(from.dx + nodeWidth / 2, from.dy) + shift;
+      final endPoint = Offset(to.dx - nodeWidth / 2, to.dy) + shift;
+      final bend = (endPoint.dx - startPoint.dx).abs() * .48;
+      final path = Path()
+        ..moveTo(startPoint.dx, startPoint.dy)
+        ..cubicTo(
+          startPoint.dx + bend,
+          startPoint.dy,
+          endPoint.dx - bend,
+          endPoint.dy,
+          endPoint.dx,
+          endPoint.dy,
+        );
+      canvas.drawPath(path, linePaint);
+      final angle = math.atan2(
+        endPoint.dy - startPoint.dy,
+        endPoint.dx - startPoint.dx,
+      );
+      final arrow = Path()
+        ..moveTo(endPoint.dx, endPoint.dy)
+        ..lineTo(
+          endPoint.dx - 12 * math.cos(angle - .48),
+          endPoint.dy - 12 * math.sin(angle - .48),
+        )
+        ..lineTo(
+          endPoint.dx - 12 * math.cos(angle + .48),
+          endPoint.dy - 12 * math.sin(angle + .48),
+        )
+        ..close();
+      canvas.drawPath(arrow, arrowPaint);
+      if (link.condition.trim().isNotEmpty) {
+        final label = TextPainter(
+          text: TextSpan(
+            text: link.condition,
+            style: const TextStyle(
+              color: Color(0xff39465a),
+              fontSize: 11,
+              backgroundColor: Color(0xfff7f9fc),
+            ),
+          ),
+          textDirection: TextDirection.ltr,
+          maxLines: 1,
+        )..layout(maxWidth: 150);
+        label.paint(
+          canvas,
+          Offset(
+            (startPoint.dx + endPoint.dx - label.width) / 2,
+            (startPoint.dy + endPoint.dy - label.height) / 2 - 9,
+          ),
+        );
+      }
+    }
+
+    // Draw each node and its locally stored character image.
+    for (final monster in chainMonsters) {
+      final original = positions[monster.id];
+      if (original == null) continue;
+      final rect = original.shift(shift);
+      final cardRRect = RRect.fromRectAndRadius(
+        rect,
+        const Radius.circular(12),
+      );
+      canvas.drawRRect(
+        cardRRect,
+        Paint()..color = Colors.white,
+      );
+      canvas.drawRRect(
+        cardRRect,
+        Paint()
+          ..color = const Color(0xffd5deea)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.2,
+      );
+
+      final imageRect = Rect.fromLTWH(
+        rect.left + 9,
+        rect.top + 9,
+        66,
+        66,
+      );
+      canvas.save();
+      canvas.clipRRect(
+        RRect.fromRectAndRadius(imageRect, const Radius.circular(9)),
+      );
+      if (monster.imageBase64.isNotEmpty) {
+        ui.Codec? codec;
+        ui.Image? characterImage;
+        try {
+          codec = await ui.instantiateImageCodec(base64Decode(monster.imageBase64));
+          final frame = await codec.getNextFrame();
+          characterImage = frame.image;
+          final source = Rect.fromLTWH(
+            0,
+            0,
+            characterImage.width.toDouble(),
+            characterImage.height.toDouble(),
+          );
+          final scale = math.max(
+            imageRect.width / source.width,
+            imageRect.height / source.height,
+          ).toDouble();
+          final drawWidth = source.width * scale;
+          final drawHeight = source.height * scale;
+          final destination = Rect.fromLTWH(
+            imageRect.center.dx - drawWidth / 2,
+            imageRect.center.dy - drawHeight / 2,
+            drawWidth,
+            drawHeight,
+          );
+          canvas.drawImageRect(
+            characterImage,
+            source,
+            destination,
+            Paint()..filterQuality = FilterQuality.high,
+          );
+        } catch (_) {
+          canvas.drawRect(
+            imageRect,
+            Paint()..color = const Color(0xffe8eef5),
+          );
+        } finally {
+          characterImage?.dispose();
+          codec?.dispose();
+        }
+      } else {
+        canvas.drawRect(
+          imageRect,
+          Paint()..color = const Color(0xffe8eef5),
+        );
+        final iconPainter = TextPainter(
+          text: const TextSpan(
+            text: '◇',
+            style: TextStyle(color: Color(0xff7a8da5), fontSize: 36),
+          ),
+          textDirection: TextDirection.ltr,
+        )..layout();
+        iconPainter.paint(
+          canvas,
+          Offset(
+            imageRect.center.dx - iconPainter.width / 2,
+            imageRect.center.dy - iconPainter.height / 2,
+          ),
+        );
+      }
+      canvas.restore();
+
+      final namePainter = TextPainter(
+        text: TextSpan(
+          text: monster.name,
+          style: const TextStyle(
+            color: Color(0xff172033),
+            fontSize: 14,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+        maxLines: 2,
+        ellipsis: '…',
+      )..layout(maxWidth: 92);
+      namePainter.paint(canvas, Offset(rect.left + 84, rect.top + 22));
+
+      final detail = monster.attribute.isEmpty
+          ? monster.stage
+          : '${monster.stage} · ${monster.attribute}';
+      final detailPainter = TextPainter(
+        text: TextSpan(
+          text: detail,
+          style: const TextStyle(
+            color: Color(0xff59677a),
+            fontSize: 10,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+        maxLines: 2,
+        ellipsis: '…',
+      )..layout(maxWidth: 92);
+      detailPainter.paint(canvas, Offset(rect.left + 84, rect.top + 52));
+    }
+
+    final picture = recorder.endRecording();
+    final rendered = await picture.toImage(pixelWidth, pixelHeight);
+    picture.dispose();
+    try {
+      final pngData = await rendered.toByteData(format: ui.ImageByteFormat.png);
+      if (pngData == null) throw StateError('无法生成 PNG 图像数据');
+      final pngBytes = pngData.buffer.asUint8List(
+        pngData.offsetInBytes,
+        pngData.lengthInBytes,
+      );
+      if (!jpeg) return Uint8List.fromList(pngBytes);
+
+      final decoded = img.decodePng(pngBytes);
+      if (decoded == null) throw StateError('PNG 解码失败，无法转换 JPG');
+      return Uint8List.fromList(img.encodeJpg(decoded, quality: 94));
+    } finally {
+      rendered.dispose();
+    }
+  }
+
   Future<void> _exportEvolutionImage({required bool jpeg}) async {
     try {
-      if (monsters.isEmpty) { _message('当前没有数码兽，无法导出进化图。'); return; }
-      await WidgetsBinding.instance.endOfFrame;
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-      final render = evolutionKey.currentContext?.findRenderObject();
-      if (render is! RenderRepaintBoundary || !render.hasSize || render.size.isEmpty) {
-        _message('进化图尚未完成绘制，请稍后再试。'); return;
+      final chain = activeChain;
+      if (chain == null) {
+        _message('请先选择一条进化链。');
+        return;
       }
-      final uiImage = await render.toImage(pixelRatio: 2.0);
-      try {
-        final data = await uiImage.toByteData(format: ImageByteFormat.png);
-        if (data == null) throw Exception('截图数据为空');
-        var bytes = data.buffer.asUint8List();
-        var name = 'DigiForge-Evolution.png';
-        var mime = 'image/png';
-        if (jpeg) {
-          final decoded = img.decodePng(bytes);
-          if (decoded == null) throw Exception('PNG 解码失败，无法转换 JPG');
-          bytes = Uint8List.fromList(img.encodeJpg(decoded, quality: 92));
-          name = 'DigiForge-Evolution.jpg';
-          mime = 'image/jpeg';
-        }
-        await _exportBytes(bytes, name, mime, '导出 DigiForge 进化链 ${jpeg ? 'JPG' : 'PNG'}');
-      } finally { uiImage.dispose(); }
-    } catch (e) { if (mounted) _message('图片导出失败：$e'); }
+      final chainCount = chain.monsterIds
+          .where((id) => monsters.any((m) => m.id == id))
+          .length;
+      if (chainCount == 0) {
+        _message('当前进化链没有数码兽，无法导出。');
+        return;
+      }
+      _message('正在生成完整进化图，请稍候…');
+      final bytes = await _renderEvolutionImage(jpeg: jpeg);
+      final safeName = chain.name
+          .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')
+          .trim();
+      final fileName =
+          '${safeName.isEmpty ? 'DigiForge-Evolution' : safeName}.${jpeg ? 'jpg' : 'png'}';
+      await _exportBytes(
+        bytes,
+        fileName,
+        jpeg ? 'image/jpeg' : 'image/png',
+        '保存进化链图片',
+      );
+    } catch (e) {
+      if (mounted) _message('图片导出失败：$e');
+    }
   }
 
   Future<void> _chooseImageExport() async {
@@ -555,8 +897,8 @@ class _HomePageState extends State<HomePage> {
     Card(child: ListTile(leading: const Icon(Icons.backup_outlined), title: const Text('导出 OC 数据备份'), subtitle: const Text('JSON 文件，包含图片与进化关系'), onTap: _backup)),
     Card(child: ListTile(leading: const Icon(Icons.restore), title: const Text('从备份恢复'), subtitle: const Text('恢复会覆盖当前设备上的数据'), onTap: _restore)),
     const SizedBox(height: 20),
-    const ListTile(leading: Icon(Icons.info_outline), title: Text('DigiForge V1.5'), subtitle: Text('本地数码兽 OC 图鉴与多进化链管理工具')),
-    const Padding(padding: EdgeInsets.all(16), child: Text('提示：可创建多条独立进化链，从同一图鉴中选择数码兽加入不同路线；每条进化链的连线独立保存。节点可拖拽并缩放/平移，图片可导出 PNG 或 JPG。旧版本备份会自动迁移为第一条进化链。')),
+    const ListTile(leading: Icon(Icons.info_outline), title: Text('DigiForge V1.6'), subtitle: Text('本地数码兽 OC 图鉴与多进化链管理工具')),
+    const Padding(padding: EdgeInsets.all(16), child: Text('提示：可创建多条独立进化链，从同一图鉴中选择数码兽加入不同路线；每条进化链的连线独立保存。节点可拖拽并缩放/平移，图片导出改为独立画布渲染，不依赖窗口截图和缩放视口；保存前会校验文件实际写入。当前版本专注 Windows 桌面端。')),
   ]);
 }
 

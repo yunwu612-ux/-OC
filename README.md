@@ -1,31 +1,37 @@
-# DigiForge V1.5
+# DigiForge V1.6 — Windows Edition
 
-DigiForge 是本地数码兽 OC 图鉴与进化链编辑器，支持 Android 与 Windows。
+DigiForge 是一个本地数码兽 OC 图鉴与进化链管理工具。本版本开发重心转为 Windows 桌面端，Android 构建暂时暂停。
 
-## V1.5 更新
-- 进化图节点可拖拽，自由调整位置并自动保存。
-- 进化图支持缩放与画布平移，适合大型多分支进化树。
-- 图片导出支持 PNG 与 JPG。
-- 导出流程先生成实际文件，再调用系统分享/保存；移动端分享不可用时回退系统文件保存，仍无路径时保存到应用文档目录并显示路径。
-- 保留 JSON 备份/恢复、本地存储、自定义阶段和多分支进化。
+## V1.6 重点：彻底重做图片导出链路
 
-## GitHub 构建
-上传整个项目到仓库根目录，通过 `.github/workflows/build-android.yml` 和 `build-windows.yml` 构建。Android 工作流使用 Android API 36。
+此前图片导出依赖 `RenderRepaintBoundary.toImage()` 截取 `InteractiveViewer` 内部画面，并通过 `file_saver` 保存。该流程容易受到视口裁切、缩放变换、绘制时序以及 Windows 保存插件行为影响。
 
+V1.6 改为：
+- 从当前进化链的数据直接绘制完整图片，不再截图窗口或可视区域。
+- 自动计算完整画布范围，尽量包含拖动到画布边缘之外的节点。
+- 导出 PNG；JPG 由 PNG 转换生成。
+- 使用 Windows 原生文件保存对话框选择位置。
+- 通过 `dart:io` 写入文件，并检查文件存在、字节数一致后才报告成功。
+- 不再依赖 `file_saver`。
+
+## 保留功能
+- 本地数码兽 OC 图鉴和图片数据
+- 多条独立进化链及链间切换
+- 自定义进化阶段、进化条件和拖拽节点
+- 数码兽关系图
+- JSON 数据备份与恢复
+- PNG / JPG 进化链图片导出
+
+## Windows 构建
+仓库包含 `.github/workflows/build-windows.yml`。上传源码后，在 GitHub 的 Actions 页面运行 `Build DigiForge Windows`，构建完成后下载 `DigiForge-Windows-V1.6` Artifact。
+
+## 本地运行
+需要 Flutter stable 和 Windows 桌面开发工具链：
 ```bash
+flutter create --platforms=windows --org com.digiforge.app .
 flutter pub get
-flutter run
+flutter analyze
+flutter build windows --release
 ```
 
-
-## V1.5 更新
-- 图片 PNG/JPG 与 JSON 备份统一使用系统文件保存 API；只有保存 API 返回成功路径时才显示保存成功。
-- 进化节点拖动期间只刷新进化画布，不再每个指针事件重建整个主页面或写入磁盘；拖动结束后统一保存位置。
-
-
-## V1.5 更新
-- 支持创建、切换、删除多条独立数码兽进化链。
-- 每条进化链可独立选择图鉴中的数码兽，并独立维护进化连线。
-- 删除进化链不会删除图鉴数码兽；移除数码兽会同步清理相关链内节点和连线。
-- 自动将 V1.4 及更早版本的单条进化数据迁移为“我的第一条进化链”。
-- 修复 Windows 导出时 MimeType 可空类型导致的编译失败。
+当前 ZIP 是完整源码；实际 Windows 编译仍需由 GitHub Actions 验证。
