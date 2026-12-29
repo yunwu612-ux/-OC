@@ -1,6 +1,6 @@
 # DigiForge V1.6 — Windows Edition
 
-DigiForge 是一个本地数码兽 OC 图鉴与进化链管理工具。本版本开发重心转为 Windows 桌面端，Android 构建暂时暂停。
+DigiForge 是一个本地数码兽 OC 图鉴与进化链管理工具。本版本开发重心转为 Windows 桌面端，Android 由于一些问题构建暂时暂停。
 
 ## V1.6 重点：彻底重做图片导出链路
 
@@ -22,9 +22,6 @@ V1.6 改为：
 - JSON 数据备份与恢复
 - PNG / JPG 进化链图片导出
 
-## Windows 构建
-仓库包含 `.github/workflows/build-windows.yml`。上传源码后，在 GitHub 的 Actions 页面运行 `Build DigiForge Windows`，构建完成后下载 `DigiForge-Windows-V1.6` Artifact。
-
 ## 本地运行
 需要 Flutter stable 和 Windows 桌面开发工具链：
 ```bash
@@ -33,5 +30,3 @@ flutter pub get
 flutter analyze
 flutter build windows --release
 ```
-
-当前 ZIP 是完整源码；实际 Windows 编译仍需由 GitHub Actions 验证。
