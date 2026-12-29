@@ -83,6 +83,25 @@ class LinkData {
       LinkData(j['from'] ?? '', j['to'] ?? '', j['condition'] ?? '');
 }
 
+class EvolutionChain {
+  EvolutionChain({required this.id, required this.name, List<String>? monsterIds, List<LinkData>? links})
+      : monsterIds = monsterIds ?? <String>[], links = links ?? <LinkData>[];
+  final String id;
+  String name;
+  final List<String> monsterIds;
+  final List<LinkData> links;
+  Map<String, dynamic> toJson() => {
+    'id': id, 'name': name, 'monsterIds': monsterIds,
+    'links': links.map((e) => e.toJson()).toList(),
+  };
+  factory EvolutionChain.fromJson(Map<String, dynamic> j) => EvolutionChain(
+    id: j['id'] ?? DateTime.now().microsecondsSinceEpoch.toString(),
+    name: j['name'] ?? '未命名进化链',
+    monsterIds: (j['monsterIds'] as List? ?? []).cast<String>(),
+    links: (j['links'] as List? ?? []).map((e) => LinkData.fromJson(Map<String, dynamic>.from(e))).toList(),
+  );
+}
+
 class RelationData {
   RelationData(this.from, this.to, this.label);
   String from;
@@ -114,7 +133,12 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   final List<Monster> monsters = [];
-  final List<LinkData> evolutions = [];
+  final List<EvolutionChain> chains = [];
+  String? activeChainId;
+  EvolutionChain? get activeChain {
+    if (chains.isEmpty) return null;
+    return chains.where((c) => c.id == activeChainId).firstOrNull ?? chains.first;
+  }
   final List<RelationData> relations = [];
   final List<String> stages = [...defaultStages];
   int tab = 0;
@@ -135,7 +159,18 @@ class _HomePageState extends State<HomePage> {
       if (await f.exists()) {
         final data = jsonDecode(await f.readAsString()) as Map<String, dynamic>;
         monsters.addAll((data['monsters'] as List? ?? []).map((e) => Monster.fromJson(Map<String,dynamic>.from(e))));
-        evolutions.addAll((data['evolutions'] as List? ?? []).map((e) => LinkData.fromJson(Map<String,dynamic>.from(e))));
+        if (data['chains'] is List && (data['chains'] as List).isNotEmpty) {
+          chains.addAll((data['chains'] as List).map((e) => EvolutionChain.fromJson(Map<String, dynamic>.from(e))));
+          activeChainId = data['activeChainId'] as String? ?? chains.first.id;
+        } else {
+          // V1.4 and earlier backups stored one global evolution list. Migrate it into a default chain.
+          final oldLinks = (data['evolutions'] as List? ?? []).map((e) => LinkData.fromJson(Map<String,dynamic>.from(e))).toList();
+          if (monsters.isNotEmpty || oldLinks.isNotEmpty) {
+            final migrated = EvolutionChain(id: _id(), name: '我的第一条进化链', monsterIds: monsters.map((m) => m.id).toList(), links: oldLinks);
+            chains.add(migrated);
+            activeChainId = migrated.id;
+          }
+        }
         relations.addAll((data['relations'] as List? ?? []).map((e) => RelationData.fromJson(Map<String,dynamic>.from(e))));
         stages
           ..clear()
@@ -151,7 +186,10 @@ class _HomePageState extends State<HomePage> {
       'version': 1,
       'stages': stages,
       'monsters': monsters.map((e) => e.toJson()).toList(),
-      'evolutions': evolutions.map((e) => e.toJson()).toList(),
+      'chains': chains.map((e) => e.toJson()).toList(),
+      'activeChainId': activeChainId,
+      // Keep a legacy field for older builds that only understand a single chain.
+      'evolutions': (chains.isNotEmpty ? chains.first.links : <LinkData>[]).map((e) => e.toJson()).toList(),
       'relations': relations.map((e) => e.toJson()).toList(),
     }));
   }
@@ -167,7 +205,10 @@ class _HomePageState extends State<HomePage> {
     if (result == 'delete' && monster != null) {
       setState(() {
         monsters.removeWhere((m) => m.id == monster.id);
-        evolutions.removeWhere((e) => e.from == monster.id || e.to == monster.id);
+        for (final chain in chains) {
+          chain.monsterIds.remove(monster.id);
+          chain.links.removeWhere((e) => e.from == monster.id || e.to == monster.id);
+        }
         relations.removeWhere((e) => e.from == monster.id || e.to == monster.id);
       });
       await _save();
@@ -182,20 +223,23 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _addLink({required bool relation}) async {
-    if (monsters.length < 2) {
-      _message('至少需要创建两只数码兽才能建立连线。');
+    final available = relation ? monsters : (activeChain?.monsterIds ?? <String>[])
+        .map((id) => monsters.where((m) => m.id == id).firstOrNull)
+        .whereType<Monster>().toList();
+    if (available.length < 2) {
+      _message(relation ? '至少需要创建两只数码兽才能建立连线。' : '请先向当前进化链添加至少两只数码兽。');
       return;
     }
     final result = await showDialog<List<String>>(
       context: context,
-      builder: (_) => LinkDialog(monsters: monsters, relation: relation),
+      builder: (_) => LinkDialog(monsters: available, relation: relation),
     );
     if (result == null) return;
     setState(() {
       if (relation) {
         relations.add(RelationData(result[0], result[1], result[2]));
       } else {
-        evolutions.add(LinkData(result[0], result[1], result[2]));
+        activeChain?.links.add(LinkData(result[0], result[1], result[2]));
       }
     });
     await _save();
@@ -234,12 +278,13 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     try {
       final ext = fileName.contains('.') ? fileName.split('.').last.toLowerCase() : 'bin';
+      final resolvedMime = MimeType.get(ext == 'jpg' ? 'jpeg' : ext) ?? MimeType.custom;
       final savedPath = await FileSaver.instance.saveAs(
         name: fileName.substring(0, fileName.length - ext.length - 1),
         bytes: bytes,
         ext: ext,
-        mimeType: MimeType.get(ext == 'jpg' ? 'jpeg' : ext),
-        customMimeType: mimeType,
+        mimeType: resolvedMime,
+        customMimeType: resolvedMime == MimeType.custom ? mimeType : null,
       );
       if (!mounted) return;
       if (savedPath == null || savedPath.trim().isEmpty) {
@@ -269,11 +314,18 @@ class _HomePageState extends State<HomePage> {
     try {
       final data = jsonDecode(utf8.decode(picked.files.single.bytes!)) as Map<String, dynamic>;
       final nextMonsters = (data['monsters'] as List).map((e) => Monster.fromJson(Map<String,dynamic>.from(e))).toList();
-      final nextEvos = (data['evolutions'] as List? ?? []).map((e) => LinkData.fromJson(Map<String,dynamic>.from(e))).toList();
+      final nextChains = (data['chains'] as List? ?? []).map((e) => EvolutionChain.fromJson(Map<String, dynamic>.from(e))).toList();
+      if (nextChains.isEmpty) {
+        final oldLinks = (data['evolutions'] as List? ?? []).map((e) => LinkData.fromJson(Map<String,dynamic>.from(e))).toList();
+        if (nextMonsters.isNotEmpty || oldLinks.isNotEmpty) {
+          nextChains.add(EvolutionChain(id: _id(), name: '我的第一条进化链', monsterIds: nextMonsters.map((m) => m.id).toList(), links: oldLinks));
+        }
+      }
       final nextRels = (data['relations'] as List? ?? []).map((e) => RelationData.fromJson(Map<String,dynamic>.from(e))).toList();
       setState(() {
         monsters..clear()..addAll(nextMonsters);
-        evolutions..clear()..addAll(nextEvos);
+        chains..clear()..addAll(nextChains);
+        activeChainId = chains.isEmpty ? null : (data['activeChainId'] as String? ?? chains.first.id);
         relations..clear()..addAll(nextRels);
         stages..clear()..addAll((data['stages'] as List? ?? defaultStages).cast<String>());
       });
@@ -397,27 +449,90 @@ class _HomePageState extends State<HomePage> {
     ]),
   ));
 
-  Widget _evolution() => Column(children: [
-    Padding(padding: const EdgeInsets.fromLTRB(16, 12, 16, 4), child: Row(children: [
-      const Expanded(child: Text('进化链 · 节点关系图', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18))),
-      IconButton(tooltip: '添加进化连线', onPressed: () => _addLink(relation: false), icon: const Icon(Icons.add_link)),
-      IconButton(tooltip: '导出 PNG / JPG', onPressed: _chooseImageExport, icon: const Icon(Icons.file_download_outlined)),
-    ])),
-    Expanded(child: monsters.isEmpty
-      ? _empty(Icons.account_tree_outlined, '还没有进化链', '先在图鉴中创建数码兽，再添加进化连线。')
-      : InteractiveViewer(
-          constrained: false, minScale: .35, maxScale: 2.8,
-          boundaryMargin: const EdgeInsets.all(500),
-          child: RepaintBoundary(
-            key: evolutionKey,
-            child: EvolutionTreeView(
-              monsters: monsters, links: evolutions, stages: stages,
-              onTapMonster: _editMonster,
-              onDragEnd: () => _save(),
-            ),
-          ),
-        )),
-  ]);
+  Future<void> _createChain() async {
+    final controller = TextEditingController();
+    final name = await showDialog<String>(context: context, builder: (ctx) => AlertDialog(
+      title: const Text('创建新的进化链'),
+      content: SizedBox(width: 380, child: TextField(controller: controller, autofocus: true, decoration: const InputDecoration(labelText: '进化链名称', hintText: '例如：亚古兽进化路线'))),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')), FilledButton(onPressed: () { if (controller.text.trim().isNotEmpty) Navigator.pop(ctx, controller.text.trim()); }, child: const Text('创建'))],
+    ));
+    controller.dispose();
+    if (name == null) return;
+    final chain = EvolutionChain(id: _id(), name: name);
+    setState(() { chains.add(chain); activeChainId = chain.id; });
+    await _save();
+    _message('已创建进化链“$name”，现在可以添加数码兽。');
+  }
+
+  Future<void> _addMonstersToChain() async {
+    final chain = activeChain;
+    if (chain == null) return;
+    if (monsters.isEmpty) { _message('请先在图鉴中创建数码兽。'); return; }
+    final selected = <String>{...chain.monsterIds};
+    final result = await showDialog<Set<String>>(context: context, builder: (ctx) => StatefulBuilder(builder: (ctx, refresh) => AlertDialog(
+      title: Text('管理“${chain.name}”中的数码兽'),
+      content: SizedBox(width: 420, height: 420, child: ListView(children: monsters.map((m) => CheckboxListTile(
+        value: selected.contains(m.id), title: Text(m.name), subtitle: Text(m.stage),
+        onChanged: (v) => refresh(() { if (v == true) { selected.add(m.id); } else { selected.remove(m.id); } }),
+      )).toList())),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('取消')), FilledButton(onPressed: () => Navigator.pop(ctx, selected), child: const Text('保存'))],
+    )));
+    if (result == null) return;
+    setState(() {
+      chain.monsterIds..clear()..addAll(result);
+      chain.links.removeWhere((l) => !result.contains(l.from) || !result.contains(l.to));
+    });
+    await _save();
+  }
+
+  Future<void> _deleteActiveChain() async {
+    final chain = activeChain;
+    if (chain == null) return;
+    final yes = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+      title: const Text('删除这条进化链？'), content: Text('将删除“${chain.name}”及其进化连线，但不会删除图鉴中的数码兽。'),
+      actions: [TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')), FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('删除'))],
+    ));
+    if (yes != true) return;
+    setState(() { chains.removeWhere((c) => c.id == chain.id); activeChainId = chains.isEmpty ? null : chains.first.id; });
+    await _save();
+  }
+
+  Widget _evolution() {
+    final chain = activeChain;
+    final chainMonsters = chain == null ? <Monster>[] : chain.monsterIds
+        .map((id) => monsters.where((m) => m.id == id).firstOrNull)
+        .whereType<Monster>().toList();
+    return Column(children: [
+      Padding(padding: const EdgeInsets.fromLTRB(12, 8, 8, 2), child: Column(children: [
+        Row(children: [
+          Expanded(child: chains.isEmpty ? const Text('进化链', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)) : DropdownButton<String>(
+            value: chain?.id, isExpanded: true, underline: const SizedBox.shrink(),
+            items: chains.map((c) => DropdownMenuItem(value: c.id, child: Text(c.name, overflow: TextOverflow.ellipsis))).toList(),
+            onChanged: (v) { if (v != null) setState(() => activeChainId = v); _save(); },
+          )),
+          IconButton(tooltip: '创建另一条进化链', onPressed: _createChain, icon: const Icon(Icons.create_new_folder_outlined)),
+        ]),
+        Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+          if (chain != null) IconButton(tooltip: '添加/管理本链数码兽', onPressed: _addMonstersToChain, icon: const Icon(Icons.group_add_outlined)),
+          if (chain != null) IconButton(tooltip: '删除当前进化链', onPressed: _deleteActiveChain, icon: const Icon(Icons.delete_outline)),
+          IconButton(tooltip: '添加进化连线', onPressed: chain == null ? null : () => _addLink(relation: false), icon: const Icon(Icons.add_link)),
+          IconButton(tooltip: '导出 PNG / JPG', onPressed: chain == null ? null : _chooseImageExport, icon: const Icon(Icons.file_download_outlined)),
+        ]),
+      ])),
+      Expanded(child: chain == null
+        ? _empty(Icons.account_tree_outlined, '还没有进化链', '点击上方文件夹按钮，创建第一条进化链。')
+        : chainMonsters.isEmpty
+          ? _empty(Icons.group_add_outlined, '这条进化链还没有数码兽', '点击上方“添加/管理本链数码兽”，从图鉴中选择数码兽。')
+          : InteractiveViewer(
+              constrained: false, minScale: .35, maxScale: 2.8,
+              boundaryMargin: const EdgeInsets.all(500),
+              child: RepaintBoundary(key: evolutionKey, child: EvolutionTreeView(
+                monsters: chainMonsters, links: chain.links, stages: stages,
+                onTapMonster: _editMonster, onDragEnd: () => _save(),
+              )),
+            )),
+    ]);
+  }
 
   Widget _relations() => Column(children: [
     Padding(padding: const EdgeInsets.fromLTRB(16, 12, 16, 4), child: Row(children: [
@@ -440,8 +555,8 @@ class _HomePageState extends State<HomePage> {
     Card(child: ListTile(leading: const Icon(Icons.backup_outlined), title: const Text('导出 OC 数据备份'), subtitle: const Text('JSON 文件，包含图片与进化关系'), onTap: _backup)),
     Card(child: ListTile(leading: const Icon(Icons.restore), title: const Text('从备份恢复'), subtitle: const Text('恢复会覆盖当前设备上的数据'), onTap: _restore)),
     const SizedBox(height: 20),
-    const ListTile(leading: Icon(Icons.info_outline), title: Text('DigiForge V1.4'), subtitle: Text('本地数码兽 OC 图鉴与进化链工具')),
-    const Padding(padding: EdgeInsets.all(16), child: Text('提示：进化链可拖拽节点并缩放/平移；图片可导出 PNG 或 JPG。移动设备会打开系统分享菜单或回退保存到应用文档目录。备份文件请妥善保存。')),
+    const ListTile(leading: Icon(Icons.info_outline), title: Text('DigiForge V1.5'), subtitle: Text('本地数码兽 OC 图鉴与多进化链管理工具')),
+    const Padding(padding: EdgeInsets.all(16), child: Text('提示：可创建多条独立进化链，从同一图鉴中选择数码兽加入不同路线；每条进化链的连线独立保存。节点可拖拽并缩放/平移，图片可导出 PNG 或 JPG。旧版本备份会自动迁移为第一条进化链。')),
   ]);
 }
 
